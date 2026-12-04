@@ -43,6 +43,7 @@ import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
+import java.io.File
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
@@ -275,11 +276,19 @@ private fun cartoSource(name: String, variant: String) = XYTileSource(
 private val CARTO_DARK = cartoSource("CartoDarkMatter2x", "dark_all")
 private val CARTO_LIGHT = cartoSource("CartoPositron2x", "light_all")
 
-/** Configuration osmdroid commune (User-Agent, rétention du cache de tuiles). */
+/** Configuration osmdroid commune (chemins de cache, User-Agent, rétention des tuiles). */
 private fun configureOsmdroid(context: Context) {
     Configuration.getInstance().apply {
-        // User-Agent requis par les serveurs de tuiles
-        userAgentValue = context.packageName
+        // OBLIGATOIRE : sans load(), osmdroidBasePath et osmdroidTileCache restent nuls,
+        // aucune tuile n'est téléchargée ni stockée → carte vide (fond uni, marqueurs visibles).
+        load(context, context.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
+        osmdroidBasePath = File(context.cacheDir, "osmdroid")
+        osmdroidTileCache = File(osmdroidBasePath, "tiles")
+        // User-Agent requis par les serveurs de tuiles : identifiant unique + contact
+        val version = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty()
+        userAgentValue = "MonumentsNearby/$version (Android; fh@fh-ec.fr)"
         // Les tuiles expirées restent servies 30 jours : utile hors ligne
         expirationExtendedDuration = 30L * 24 * 60 * 60 * 1000
     }
