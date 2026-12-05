@@ -68,7 +68,7 @@ fun rememberMapHandle(): MapHandle = remember { MapHandle() }
 
 /**
  * Carte (osmdroid — gratuit, sans clé API).
- * - Tuiles CARTO (Dark Matter en thème sombre, Positron en clair), haute densité
+ * - Tuiles OpenStreetMap standard (sans clé API)
  * - Repère bleu "je suis ici", suivi de la position en balade guidée
  * - Cercles en pointillés (couleur d'accent) : temps de marche 5 min (400 m) et 15 min (1 200 m)
  * - Épingles regroupées en grappes numérotées sous le zoom [CLUSTER_MAX_ZOOM]
@@ -109,12 +109,12 @@ fun MonumentsMap(
         val myPosition = GeoPoint(centerLat, centerLon)
         lateinit var myMarker: Marker
         val mapView = MapView(context).apply {
-            setTileSource(if (style.dark) CARTO_DARK else CARTO_LIGHT)
+            setTileSource(OSM_TILES)
             setMultiTouchControls(true)
             controller.setZoom(15.0)
             controller.setCenter(myPosition)
 
-            // Attribution des tuiles (obligatoire pour OSM comme pour CARTO)
+            // Attribution des tuiles (obligatoire pour OSM)
             overlays.add(
                 CopyrightOverlay(context).apply {
                     setTextColor(if (style.dark) Color.LTGRAY else Color.DKGRAY)
@@ -260,21 +260,22 @@ private data class MapStyle(
     val labelStroke: Int
 )
 
-private const val CARTO_ATTRIBUTION = "© OpenStreetMap contributors © CARTO"
+private const val OSM_ATTRIBUTION = "© OpenStreetMap contributors"
 
-private fun cartoSource(name: String, variant: String) = XYTileSource(
-    name, 0, 20, 512, "@2x.png",
-    arrayOf(
-        "https://a.basemaps.cartocdn.com/$variant/",
-        "https://b.basemaps.cartocdn.com/$variant/",
-        "https://c.basemaps.cartocdn.com/$variant/"
-    ),
-    CARTO_ATTRIBUTION
+/**
+ * Tuiles OpenStreetMap standard (gratuites, sans clé). CARTO, utilisé jusqu'ici
+ * pour les variantes sombre et claire, exige désormais une clé API : ses tuiles
+ * sans clé ne renvoient plus la carte mais un filigrane « API KEY REQUIRED ».
+ */
+private val OSM_TILES = XYTileSource(
+    "OpenStreetMap",
+    0,
+    19,
+    256,
+    ".png",
+    arrayOf("https://tile.openstreetmap.org/"),
+    OSM_ATTRIBUTION
 )
-
-/** Tuiles CARTO (gratuites, attribution requise), en haute densité (@2x). */
-private val CARTO_DARK = cartoSource("CartoDarkMatter2x", "dark_all")
-private val CARTO_LIGHT = cartoSource("CartoPositron2x", "light_all")
 
 /** Configuration osmdroid commune (chemins de cache, User-Agent, rétention des tuiles). */
 private fun configureOsmdroid(context: Context) {
@@ -302,7 +303,7 @@ sealed class OfflineTilesEvent {
 }
 
 /**
- * Télécharge dans le cache osmdroid les tuiles CARTO d'un carré de [radiusM]
+ * Télécharge dans le cache osmdroid les tuiles OSM d'un carré de [radiusM]
  * autour de [lat],[lon] (zooms 12 à 16, 15 au-delà de 5 km). Doit être appelé
  * sur le thread principal ; [onEvent] y est rappelé.
  */
@@ -315,7 +316,7 @@ fun downloadOfflineTiles(
     onEvent: (OfflineTilesEvent) -> Unit
 ) {
     configureOsmdroid(context)
-    val source = if (dark) CARTO_DARK else CARTO_LIGHT
+    val source = OSM_TILES
     val manager = CacheManager(source, SqlTileWriter(), 0, 20)
     val dLat = radiusM / 111_320.0
     val dLon = radiusM / (111_320.0 * cos(Math.toRadians(lat)))
