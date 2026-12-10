@@ -138,17 +138,44 @@ class MonumentsViewModel(application: Application) : AndroidViewModel(applicatio
     private val _geofencesActive = MutableStateFlow(false)
     val geofencesActive: StateFlow<Boolean> = _geofencesActive
 
+    /** Raison affichée à l'utilisateur quand l'alerte n'a pas pu être activée. */
+    private val _geofenceMessage = MutableStateFlow<String?>(null)
+    val geofenceMessage: StateFlow<String?> = _geofenceMessage
+
+    fun clearGeofenceMessage() {
+        _geofenceMessage.value = null
+    }
+
     /** Active/désactive l'alerte quand on s'approche d'un monument majeur. */
     fun toggleGeofences() {
         if (_geofencesActive.value) {
             geofenceHelper.stop()
             _geofencesActive.value = false
-        } else {
-            val current = _state.value as? UiState.Success ?: return
-            val monuments = GeofenceHelper.selectMonuments(current.monuments)
-            if (monuments.isEmpty()) return
-            geofenceHelper.start(monuments)
-            _geofencesActive.value = true
+            return
+        }
+        val current = _state.value as? UiState.Success
+        // Seuls les résultats « Autour de moi » décrivent la position courante :
+        // activer la cloche depuis « Ville : Lyon » posait 20 geofences à Lyon
+        // alors que l'utilisateur était à Paris, et l'état restait « actif ».
+        if (current == null || current.mode != AppMode.MONUMENTS) {
+            _geofenceMessage.value = "Cherche d'abord les monuments autour de toi."
+            return
+        }
+        val monuments = GeofenceHelper.selectMonuments(current.monuments)
+        if (monuments.isEmpty()) return
+        if (!geofenceHelper.hasPermission()) {
+            // COARSE seule suffit à se localiser, pas à enregistrer des geofences.
+            _geofenceMessage.value =
+                "L'alerte de proximité exige la localisation précise : autorise-la dans les réglages."
+            return
+        }
+        viewModelScope.launch {
+            val started = geofenceHelper.start(monuments)
+            _geofencesActive.value = started
+            if (!started) {
+                _geofenceMessage.value =
+                    "Alerte de proximité impossible : le système a refusé l'enregistrement."
+            }
         }
     }
 

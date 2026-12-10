@@ -5,6 +5,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -43,7 +44,20 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     private val backgroundLocationLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            // Le résultat était ignoré : l'alerte s'affichait « active » sans
+            // que l'utilisateur sache qu'elle ne se déclenche qu'app ouverte.
+            Toast.makeText(
+                this,
+                if (granted) {
+                    "Alerte de proximité : elle fonctionne aussi app fermée."
+                } else {
+                    "Localisation en arrière-plan refusée : l'alerte ne fonctionnera qu'app ouverte."
+                },
+                Toast.LENGTH_LONG
+            ).show()
+            viewModel.toggleGeofences()
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,7 +124,8 @@ class MainActivity : ComponentActivity() {
     /**
      * Active/désactive l'alerte de proximité. Les geofences ne se déclenchent
      * en arrière-plan qu'avec ACCESS_BACKGROUND_LOCATION : on la demande à
-     * l'activation (l'alerte fonctionne quand même app ouverte en attendant).
+     * l'activation, et on n'active qu'après la réponse (l'alerte fonctionne
+     * quand même app ouverte si elle est refusée).
      */
     private fun toggleGeofences() {
         val enabling = !viewModel.geofencesActive.value
@@ -119,6 +134,7 @@ class MainActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
         ) {
             backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            return
         }
         viewModel.toggleGeofences()
     }

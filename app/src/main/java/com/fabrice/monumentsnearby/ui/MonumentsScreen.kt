@@ -172,6 +172,16 @@ fun MonumentsScreen(
     val notify: (String) -> Unit = { msg ->
         uiScope.launch { snackbarHostState.showSnackbar(msg) }
     }
+    // L'alerte de proximité ne s'allume qu'en cas de succès : le ViewModel
+    // explique ici pourquoi elle n'a pas pu être activée (permission précise,
+    // résultats d'une autre ville, refus du système).
+    val geofenceMessage by viewModel.geofenceMessage.collectAsStateWithLifecycle()
+    LaunchedEffect(geofenceMessage) {
+        geofenceMessage?.let {
+            notify(it)
+            viewModel.clearGeofenceMessage()
+        }
+    }
     // Itinéraire : jusque-là, l'échec (pas d'app de cartes) était silencieux
     val navigateTo: (Monument) -> Unit = { m ->
         if (!openMaps(context, m)) notify("Aucune application de cartes installée")
