@@ -378,13 +378,23 @@ internal fun AroundContent(
             now = System.currentTimeMillis()
         }
     }
-    val updatedLabel = lastLocatedAt?.let { t ->
-        val min = ((now - t) / 60_000L).coerceAtLeast(0)
-        when {
-            min < 1 -> "à l'instant"
-            min < 60 -> "il y a $min min"
-            else -> "il y a ${min / 60} h"
+    val cachedAt = effective?.cachedAt
+    val updatedLabel = when {
+        // Résultats issus du cache : on affiche leur vraie date, pas l'heure de
+        // la tentative réseau qui vient d'échouer (« à l'instant » mensonger).
+        cachedAt != null ->
+            remember(cachedAt) {
+                "résultats du " + SimpleDateFormat("d MMMM", Locale.FRENCH).format(Date(cachedAt))
+            }
+        lastLocatedAt != null -> {
+            val min = ((now - lastLocatedAt!!) / 60_000L).coerceAtLeast(0)
+            when {
+                min < 1 -> "à l'instant"
+                min < 60 -> "il y a $min min"
+                else -> "il y a ${min / 60} h"
+            }
         }
+        else -> null
     }
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
     var sortByYear by rememberSaveable { mutableStateOf(false) }

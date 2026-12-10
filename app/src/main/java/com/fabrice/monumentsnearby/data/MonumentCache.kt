@@ -1,19 +1,28 @@
 package com.fabrice.monumentsnearby.data
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
 /**
- * Cache hors-ligne du dernier résultat de recherche (monuments « Autour de
- * moi » ou d'une ville), persisté en JSON dans le stockage interne.
- * - Affiché quand la localisation ou le réseau échouent
- * - Lu par le worker « Monument du jour »
+ * Cache hors-ligne du dernier résultat de recherche, persisté en JSON dans le
+ * stockage interne.
+ * - Un fichier par mode de recherche : « Autour de moi » et « Ville » ont des
+ *   jeux de résultats et des distances distincts ; les mélanger faisait
+ *   réafficher Lyon dans l'onglet « Autour de moi » après un échec à Paris.
+ * - [Cached.savedAt] permet d'afficher l'âge réel des résultats hors-ligne.
+ * - Lu par le worker « Monument du jour » (cache [Kind.AROUND] uniquement).
  */
 object MonumentCache {
 
-    private const val FILE_NAME = "last_results.json"
+    /** Mode de recherche auquel appartient un cache — un fichier par mode. */
+    enum class Kind(internal val fileName: String) {
+        AROUND("last_results_around.json"),
+        CITY("last_results_city.json")
+    }
 
     data class Cached(
         val monuments: List<Monument>,
@@ -23,7 +32,14 @@ object MonumentCache {
         val savedAt: Long
     )
 
-    fun save(context: Context, monuments: List<Monument>, lat: Double, lon: Double, title: String) {
+    suspend fun save(
+        context: Context,
+        kind: Kind,
+        monuments: List<Monument>,
+        lat: Double,
+        lon: Double,
+        title: String
+    ) = withContext(Dispatchers.IO) {
         try {
             val root = JSONObject()
                 .put("lat", lat)
@@ -33,22 +49,30 @@ object MonumentCache {
                 .put("monuments", JSONArray().also { arr ->
                     monuments.forEach { arr.put(toJson(it)) }
                 })
-            File(context.filesDir, FILE_NAME).writeText(root.toString())
+            val file = File(context.filesDir, kind.fileName)
+            // Écriture atomique : une coupure en cours d'écriture ne doit pas
+            // laisser un JSON tronqué à la place du dernier cache valide.
+            val tmp = File(context.filesDir, kind.fileName + ".tmp")
+            tmp.writeText(root.toString())
+            if (!tmp.renameTo(file)) {
+                file.writeText(root.toString())
+                tmp.delete()
+            }
         } catch (e: Exception) {
             // cache best-effort : un échec d'écriture ne doit rien casser
         }
     }
 
-    fun load(context: Context): Cached? {
-        return try {
-            val file = File(context.filesDir, FILE_NAME)
-            if (!file.exists()) return null
+    suspend fun load(context: Context, kind: Kind): Cached? = withContext(Dispatchers.IO) {
+        try {
+            val file = File(context.filesDir, kind.fileName)
+            if (!file.exists()) return@withContext null
             val root = JSONObject(file.readText())
-            val arr = root.optJSONArray("monuments") ?: return null
+            val arr = root.optJSONArray("monuments") ?: return@withContext null
             val monuments = (0 until arr.length()).mapNotNull { i ->
                 fromJson(arr.optJSONObject(i) ?: return@mapNotNull null)
             }
-            if (monuments.isEmpty()) return null
+            if (monuments.isEmpty()) return@withContext null
             Cached(
                 monuments = monuments,
                 lat = root.optDouble("lat", 0.0),

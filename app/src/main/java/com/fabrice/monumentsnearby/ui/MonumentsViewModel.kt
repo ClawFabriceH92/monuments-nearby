@@ -44,7 +44,9 @@ sealed interface UiState {
         val lat: Double,
         val lon: Double,
         val mode: AppMode = AppMode.MONUMENTS,
-        val title: String = "Monuments à proximité"
+        val title: String = "Monuments à proximité",
+        /** Horodatage du cache quand ces résultats viennent du hors-ligne (null = réseau). */
+        val cachedAt: Long? = null
     ) : UiState
     data class Error(val message: String) : UiState
 }
@@ -136,17 +138,44 @@ class MonumentsViewModel(application: Application) : AndroidViewModel(applicatio
     private val _geofencesActive = MutableStateFlow(false)
     val geofencesActive: StateFlow<Boolean> = _geofencesActive
 
+    /** Raison affichée à l'utilisateur quand l'alerte n'a pas pu être activée. */
+    private val _geofenceMessage = MutableStateFlow<String?>(null)
+    val geofenceMessage: StateFlow<String?> = _geofenceMessage
+
+    fun clearGeofenceMessage() {
+        _geofenceMessage.value = null
+    }
+
     /** Active/désactive l'alerte quand on s'approche d'un monument majeur. */
     fun toggleGeofences() {
         if (_geofencesActive.value) {
             geofenceHelper.stop()
             _geofencesActive.value = false
-        } else {
-            val current = _state.value as? UiState.Success ?: return
-            val monuments = GeofenceHelper.selectMonuments(current.monuments)
-            if (monuments.isEmpty()) return
-            geofenceHelper.start(monuments)
-            _geofencesActive.value = true
+            return
+        }
+        val current = _state.value as? UiState.Success
+        // Seuls les résultats « Autour de moi » décrivent la position courante :
+        // activer la cloche depuis « Ville : Lyon » posait 20 geofences à Lyon
+        // alors que l'utilisateur était à Paris, et l'état restait « actif ».
+        if (current == null || current.mode != AppMode.MONUMENTS) {
+            _geofenceMessage.value = "Cherche d'abord les monuments autour de toi."
+            return
+        }
+        val monuments = GeofenceHelper.selectMonuments(current.monuments)
+        if (monuments.isEmpty()) return
+        if (!geofenceHelper.hasPermission()) {
+            // COARSE seule suffit à se localiser, pas à enregistrer des geofences.
+            _geofenceMessage.value =
+                "L'alerte de proximité exige la localisation précise : autorise-la dans les réglages."
+            return
+        }
+        viewModelScope.launch {
+            val started = geofenceHelper.start(monuments)
+            _geofencesActive.value = started
+            if (!started) {
+                _geofenceMessage.value =
+                    "Alerte de proximité impossible : le système a refusé l'enregistrement."
+            }
         }
     }
 
@@ -233,24 +262,74 @@ class MonumentsViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun load(lat: Double, lon: Double) {
         _state.value = UiState.Loading
-        _lastLocatedAt.value = System.currentTimeMillis()
         viewModelScope.launch {
             val result = try {
                 val raw = OverpassClient.fetchMonuments(lat, lon, radiusM = _searchRadiusM.value)
-                var enriched = WikidataClient.enrich(raw) // ontologie + types + photos
-                enriched = WikipediaClient.enrich(enriched) // résumés d'articles
-                MonumentCache.save(
-                    getApplication<Application>(), enriched, lat, lon, "Monuments à proximité"
-                )
+                // OSM + Wikidata (ontologie, types, photos) suffisent à afficher :
+                // les résumés Wikipédia, beaucoup plus lents, arrivent après.
+                val enriched = WikidataClient.enrich(raw)
                 UiState.Success(enriched, lat, lon, AppMode.MONUMENTS, "Monuments à proximité")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // Réseau KO → derniers résultats en cache plutôt qu'une erreur sèche
-                cachedFallback() ?: UiState.Error(e.message ?: "Erreur inconnue")
+                // Réseau KO → derniers résultats « Autour de moi » en cache
+                cachedFallback(MonumentCache.Kind.AROUND, AppMode.MONUMENTS, "Monuments à proximité")
+                    ?: UiState.Error(e.message ?: "Erreur inconnue")
             }
-            if (result is UiState.Success) _lastMonuments.value = result
+            if (result is UiState.Success) {
+                _lastMonuments.value = result
+                // Horodaté seulement en cas de succès : marquer l'heure de la
+                // tentative faisait afficher « à l'instant » sur un cache ancien.
+                if (result.cachedAt == null) _lastLocatedAt.value = System.currentTimeMillis()
+            }
             _state.value = result
-            if (result is UiState.Success && _wikidataDiscovery.value && result.mode == AppMode.MONUMENTS) {
-                discoverMore(result)
+            if (result is UiState.Success && result.cachedAt == null) {
+                if (_wikidataDiscovery.value) discoverMore(result)
+                enrichSummaries(result, MonumentCache.Kind.AROUND)
+            }
+        }
+    }
+
+    /**
+     * Second temps non bloquant : la liste est déjà publiée, on complète les
+     * résumés Wikipédia en tâche de fond puis on republie. Avant, l'écran
+     * restait sur « Recherche… » le temps de 40 à 80 requêtes HTTP.
+     */
+    private fun enrichSummaries(base: UiState.Success, kind: MonumentCache.Kind) {
+        viewModelScope.launch {
+            val withSummaries = try {
+                WikipediaClient.enrich(base.monuments)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                base.monuments
+            }
+            val summariesById = withSummaries.associateBy { it.id }
+            fun applyTo(list: List<Monument>): List<Monument> = list.map { m ->
+                summariesById[m.id]?.let { e ->
+                    m.copy(description = e.description ?: m.description)
+                } ?: m
+            }
+            // On repart de l'état courant : la découverte Wikidata a pu ajouter
+            // des lieux pendant l'enrichissement, il ne faut pas les écraser.
+            val current = _state.value as? UiState.Success
+            if (current != null && current.mode == base.mode &&
+                current.lat == base.lat && current.lon == base.lon
+            ) {
+                val updated = current.copy(monuments = applyTo(current.monuments))
+                if (base.mode == AppMode.MONUMENTS) _lastMonuments.value = updated
+                if (_state.value === current) _state.value = updated
+                MonumentCache.save(
+                    getApplication<Application>(), kind,
+                    updated.monuments, updated.lat, updated.lon, updated.title
+                )
+            } else {
+                val updated = base.copy(monuments = applyTo(base.monuments))
+                if (base.mode == AppMode.MONUMENTS) _lastMonuments.value = updated
+                MonumentCache.save(
+                    getApplication<Application>(), kind,
+                    updated.monuments, updated.lat, updated.lon, updated.title
+                )
             }
         }
     }
@@ -259,7 +338,7 @@ class MonumentsViewModel(application: Application) : AndroidViewModel(applicatio
      * Second temps : lieux patrimoniaux connus de Wikidata mais absents
      * d'OpenStreetMap (art public, plaques, sites…). Les résultats Overpass
      * sont affichés tout de suite ; les découvertes s'y ajoutent ensuite, si
-     * l'écran montre toujours le même résultat.
+     * l'écran montre toujours la même recherche.
      */
     private fun discoverMore(base: UiState.Success) {
         viewModelScope.launch {
@@ -272,22 +351,37 @@ class MonumentsViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (e: Exception) {
                 emptyList()
             }
-            if (extra.isEmpty() || _state.value !== base) return@launch
-            val ids = base.monuments.map { it.id }.toSet()
-            val merged = (base.monuments + extra.filter { it.id !in ids }).sortedBy { it.distanceM }
-            val updated = base.copy(monuments = merged)
-            MonumentCache.save(getApplication<Application>(), merged, base.lat, base.lon, base.title)
+            if (extra.isEmpty()) return@launch
+            val current = _state.value as? UiState.Success ?: return@launch
+            if (current.mode != AppMode.MONUMENTS ||
+                current.lat != base.lat || current.lon != base.lon
+            ) return@launch
+            val ids = current.monuments.map { it.id }.toSet()
+            val merged = (current.monuments + extra.filter { it.id !in ids }).sortedBy { it.distanceM }
+            val updated = current.copy(monuments = merged)
+            MonumentCache.save(
+                getApplication<Application>(), MonumentCache.Kind.AROUND,
+                merged, updated.lat, updated.lon, updated.title
+            )
             _lastMonuments.value = updated
             _state.value = updated
         }
     }
 
-    /** Derniers résultats en cache, présentés comme état hors-ligne. */
-    private fun cachedFallback(): UiState.Success? =
-        MonumentCache.load(getApplication<Application>())?.let {
+    /** Derniers résultats en cache pour un mode, présentés comme état hors-ligne. */
+    private suspend fun cachedFallback(
+        kind: MonumentCache.Kind,
+        mode: AppMode,
+        title: String
+    ): UiState.Success? =
+        MonumentCache.load(getApplication<Application>(), kind)?.let {
             UiState.Success(
-                it.monuments, it.lat, it.lon, AppMode.MONUMENTS,
-                "${it.title} (hors-ligne)"
+                monuments = it.monuments,
+                lat = it.lat,
+                lon = it.lon,
+                mode = mode,
+                title = "$title (hors-ligne)",
+                cachedAt = it.savedAt
             )
         }
 
@@ -421,23 +515,34 @@ class MonumentsViewModel(application: Application) : AndroidViewModel(applicatio
     fun loadCityAt(city: GeocoderClient.City) {
         _state.value = UiState.Loading
         viewModelScope.launch {
-            _state.value = try {
+            val result = try {
                 val raw = OverpassClient.fetchMonuments(city.lat, city.lon, radiusM = 6000)
-                var enriched = WikidataClient.enrich(raw)
-                enriched = WikipediaClient.enrich(enriched)
-                // Guide Wikivoyage (non bloquant)
-                _cityGuide.value = try {
-                    WikipediaClient.fetchWikivoyageSummary(city.name)?.let { city.name to it }
-                } catch (e: Exception) {
-                    null
-                }
-                MonumentCache.save(
-                    getApplication<Application>(), enriched, city.lat, city.lon, "Ville : ${city.name}"
-                )
-                rememberCity(city)
+                // Liste publiée dès OSM+Wikidata ; résumés et guide ensuite.
+                val enriched = WikidataClient.enrich(raw)
                 UiState.Success(enriched, city.lat, city.lon, AppMode.CITY, "Ville : ${city.name}")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                UiState.Error(e.message ?: "Erreur inconnue")
+                // Le cache « Ville » est distinct de celui d'« Autour de moi » :
+                // un échec ici ne doit jamais réafficher la position courante.
+                cachedFallback(MonumentCache.Kind.CITY, AppMode.CITY, "Ville : ${city.name}")
+                    ?: UiState.Error(e.message ?: "Erreur inconnue")
+            }
+            _state.value = result
+            if (result is UiState.Success && result.cachedAt == null) {
+                rememberCity(city)
+                // Guide Wikivoyage dans sa propre coroutine : un guide lent ne
+                // doit pas retarder l'affichage des monuments de la ville.
+                launch {
+                    _cityGuide.value = try {
+                        WikipediaClient.fetchWikivoyageSummary(city.name)?.let { city.name to it }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+                enrichSummaries(result, MonumentCache.Kind.CITY)
             }
         }
     }
@@ -506,15 +611,19 @@ class MonumentsViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onLocationUnavailable() {
-        // Sans position, montrer au moins les derniers résultats en cache
-        val fallback = cachedFallback()
-        if (fallback != null) {
-            _lastMonuments.value = fallback
-            _state.value = fallback
-        } else {
-            _state.value = UiState.Error(
-                "Position introuvable. Vérifie que le GPS est activé et dehors/à la fenêtre."
+        // Sans position, montrer au moins les derniers résultats « Autour de moi ».
+        viewModelScope.launch {
+            val fallback = cachedFallback(
+                MonumentCache.Kind.AROUND, AppMode.MONUMENTS, "Monuments à proximité"
             )
+            if (fallback != null) {
+                _lastMonuments.value = fallback
+                _state.value = fallback
+            } else {
+                _state.value = UiState.Error(
+                    "Position introuvable. Vérifie que le GPS est activé et dehors/à la fenêtre."
+                )
+            }
         }
     }
 

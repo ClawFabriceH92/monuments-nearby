@@ -19,7 +19,9 @@ import com.google.android.gms.location.GeofencingClient
 import com.google.android.gms.location.GeofencingEvent
 import com.google.android.gms.location.GeofencingRequest
 import com.google.android.gms.location.LocationServices
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
+import kotlin.coroutines.resume
 
 /** Monument dont on vient d'entrer dans le rayon d'alerte. */
 data class NearbyAlert(
@@ -41,7 +43,8 @@ object GuidedVisitBus {
 
 /**
  * Géofencing des monuments les plus proches : alerte quand on entre dans un
- * rayon de 100 m autour d'un monument. Max 20 geofences (limite Play).
+ * rayon de 100 m autour d'un monument. Plafonné à 20 geofences par choix
+ * produit (la limite imposée par Play Services est de 100 par application).
  */
 class GeofenceHelper(private val context: Context) {
 
@@ -70,6 +73,7 @@ class GeofenceHelper(private val context: Context) {
         }
     }
 
+    /** Le géofencing exige la localisation précise (FINE), pas seulement COARSE. */
     fun hasPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
@@ -85,8 +89,15 @@ class GeofenceHelper(private val context: Context) {
         )
     }
 
-    fun start(monuments: List<Monument>) {
-        if (!hasPermission() || monuments.isEmpty()) return
+    /**
+     * Enregistre les geofences des [monuments].
+     * @return true seulement si Play Services a accepté la requête — l'appelant
+     * ne doit allumer l'état « alerte active » qu'après ce succès. Avant, un
+     * échec silencieux (permission approximative, GPS coupé, limite atteinte)
+     * laissait la cloche dorée alors qu'aucune geofence n'existait.
+     */
+    suspend fun start(monuments: List<Monument>): Boolean {
+        if (!hasPermission() || monuments.isEmpty()) return false
         createChannel()
         val geofences = monuments.map { m ->
             Geofence.Builder()
@@ -97,8 +108,14 @@ class GeofenceHelper(private val context: Context) {
                 .build()
         }
         // Mapper requestId → {id, nom, description} (lu par le receiver pour la
-        // notification, le pop-up de proximité et la lecture audio)
-        val names = JSONObject()
+        // notification, le pop-up de proximité et la lecture audio). On fusionne
+        // avec la table existante au lieu de la remplacer : si le retrait des
+        // anciennes geofences échoue, leurs noms restent lisibles.
+        val names = try {
+            JSONObject(prefs.getString("names", "{}") ?: "{}")
+        } catch (e: Exception) {
+            JSONObject()
+        }
         geofences.forEachIndexed { index, g ->
             val m = monuments[index]
             names.put(
@@ -115,11 +132,31 @@ class GeofenceHelper(private val context: Context) {
             .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER)
             .addGeofences(geofences)
             .build()
-        client.addGeofences(request, geofencePendingIntent())
+        return try {
+            // Les geofences Play Services survivent à la mort du process :
+            // sans retrait préalable, réactiver après un redémarrage empile
+            // 20 nouvelles geofences à l'ancienne position.
+            removeAll()
+            suspendCancellableCoroutine { cont ->
+                client.addGeofences(request, geofencePendingIntent())
+                    .addOnSuccessListener { if (cont.isActive) cont.resume(true) }
+                    .addOnFailureListener { if (cont.isActive) cont.resume(false) }
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private suspend fun removeAll(): Boolean = suspendCancellableCoroutine { cont ->
+        client.removeGeofences(geofencePendingIntent())
+            .addOnSuccessListener { if (cont.isActive) cont.resume(true) }
+            .addOnFailureListener { if (cont.isActive) cont.resume(false) }
     }
 
     fun stop() {
         client.removeGeofences(geofencePendingIntent())
+        // Plus aucune geofence enregistrée : la table de noms n'a plus d'objet.
+        prefs.edit().remove("names").apply()
     }
 
     private fun createChannel() {
@@ -146,7 +183,7 @@ class GeofenceReceiver : BroadcastReceiver() {
         // Compat : les anciennes entrées étaient de simples chaînes (nom seul).
         val prefs = context.getSharedPreferences("geofence", Context.MODE_PRIVATE)
         val names = try {
-            JSONObject(prefs.getString("names", "{}"))
+            JSONObject(prefs.getString("names", "{}") ?: "{}")
         } catch (e: Exception) {
             JSONObject()
         }

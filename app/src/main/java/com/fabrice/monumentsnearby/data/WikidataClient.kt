@@ -27,6 +27,11 @@ object WikidataClient {
     suspend fun enrich(monuments: List<Monument>): List<Monument> {
         val withIds = monuments.filter { !it.wikidataId.isNullOrBlank() }
         if (withIds.isEmpty()) return monuments
+        // Le statut « majeur » est calculé AVANT l'enrichissement : enrichOne
+        // remplace `kind` (tag OSM) par le libellé ontologique Wikidata
+        // (« château fort », « église paroissiale »…), sur lequel l'ancienne
+        // égalité exacte ne reconnaissait plus un monument d'importance.
+        val majorBefore = monuments.associate { it.id to isMajor(it) }
         return try {
             withContext(Dispatchers.IO) {
                 val entities = fetchEntities(withIds.map { it.wikidataId!! })
@@ -36,7 +41,9 @@ object WikidataClient {
                     val entity = entities[qid] ?: return@map m
                     enrichOne(m, entity, typeLabels)
                 }
-                deduplicate(enriched).map { it.copy(important = isMajor(it)) }
+                deduplicate(enriched).map {
+                    it.copy(important = majorBefore[it.id] == true || isMajor(it))
+                }
             }
         } catch (e: Exception) {
             monuments // enrichissement non bloquant
@@ -74,9 +81,18 @@ object WikidataClient {
         "manoir", "hôtel particulier", "basilique", "chapelle", "champ de bataille"
     )
 
-    private fun isMajor(m: Monument): Boolean {
+    /**
+     * Un monument est « majeur » s'il a un article Wikipédia dédié (proxy de
+     * notoriété) ou si son type relève du patrimoine. Le test se fait par
+     * catégorie/sous-chaîne et non par égalité exacte : « château fort »,
+     * « musée d'art » ou « église paroissiale » doivent rester majeurs, alors
+     * qu'ils ne figuraient pas mot pour mot dans [MAJOR_KINDS].
+     */
+    internal fun isMajor(m: Monument): Boolean {
         if (!m.wikipediaTitle.isNullOrBlank()) return true
-        return MAJOR_KINDS.contains(m.kind.lowercase())
+        if (m.category() != "autre") return true
+        val k = m.kind.lowercase()
+        return MAJOR_KINDS.any { k.contains(it) }
     }
 
     private suspend fun fetchEntities(ids: List<String>): Map<String, JSONObject> {
@@ -494,6 +510,9 @@ object WikidataClient {
      */
     suspend fun fetchMuseumArtworks(qid: String, limit: Int = 100): List<Monument> =
         withContext(Dispatchers.IO) {
+            // QID venant d'un tag OSM : on refuse tout ce qui n'est pas un QID
+            // avant de l'interpoler dans le SPARQL.
+            if (!isValidWikidataId(qid)) return@withContext emptyList()
             val sparql = """
                 SELECT ?work ?workLabel ?artistLabel ?date ?image ?typeLabel ?wikiTitle WHERE {
                   ?work wdt:P195 wd:$qid .

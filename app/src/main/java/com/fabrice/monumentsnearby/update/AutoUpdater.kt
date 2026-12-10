@@ -71,12 +71,43 @@ object AutoUpdater {
         }
     }
 
-    /** Installe l'APK déjà téléchargé. Retourne false si permission manquante ou fichier absent. */
+    /** Installe l'APK déjà téléchargé. Retourne false si permission manquante,
+     *  fichier absent ou signature différente de celle de l'app installée. */
     fun installDownloaded(context: Context): Boolean {
         if (!canRequestInstalls(context)) return false
         val file = apkFile(context)
         if (!file.exists() || file.length() == 0L) return false
+        if (!isTrustedApk(context, file)) {
+            file.delete() // APK non signé par notre clé : on ne propose rien
+            return false
+        }
         return installApk(context, file)
+    }
+
+    /**
+     * Vérifie que l'APK téléchargé est signé par la même clé que l'application
+     * installée. Android refuserait de toute façon l'installation, mais un
+     * dépôt ou un workflow compromis produirait un APK parfaitement valide :
+     * on refuse avant de lancer l'installeur.
+     */
+    fun isTrustedApk(context: Context, file: File): Boolean {
+        return try {
+            val pm = context.packageManager
+            val archive = pm.getPackageArchiveInfo(
+                file.absolutePath,
+                PackageManager.GET_SIGNING_CERTIFICATES,
+            ) ?: return false
+            val archiveSigners = archive.signingInfo?.apkContentsSigners ?: return false
+            val selfSigners = pm.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES,
+            ).signingInfo?.apkContentsSigners ?: return false
+            if (archiveSigners.isEmpty() || selfSigners.isEmpty()) return false
+            val trusted = selfSigners.map { it.toCharsString() }.toSet()
+            archiveSigners.all { it.toCharsString() in trusted }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun installApk(context: Context, file: File): Boolean {

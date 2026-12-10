@@ -25,7 +25,8 @@ class DailyDiscoveryWorker(
 
     override suspend fun doWork(): Result {
         val context = applicationContext
-        val cached = MonumentCache.load(context) ?: return Result.success()
+        val cached = MonumentCache.load(context, MonumentCache.Kind.AROUND)
+            ?: return Result.success()
         val visited = VisitRepository(context).visited().keys
         val candidates = cached.monuments.filter { it.important && it.id !in visited }
         val pick = candidates.randomOrNull() ?: return Result.success()

@@ -24,9 +24,11 @@
         android:name="android.hardware.location.gps"
         android:required="false" />
 
+    <!-- Pas de sauvegarde cloud : notes privées, favoris, historique de visites
+         et traces de balade ne doivent pas quitter l'appareil sans demande. -->
     <application
         android:name=".MonumentsApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
