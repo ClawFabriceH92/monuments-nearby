@@ -15,8 +15,8 @@ android {
         applicationId = "com.fabrice.monumentsnearby"
         minSdk = 29
         targetSdk = 35
-        versionCode = 31
-         versionName = "0.19.3"
+        versionCode = 32
+         versionName = "0.19.4"
     }
 
     signingConfigs {
