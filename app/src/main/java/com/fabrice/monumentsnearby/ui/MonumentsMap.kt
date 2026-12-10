@@ -29,6 +29,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.fabrice.monumentsnearby.R
+import com.fabrice.monumentsnearby.data.Http
 import com.fabrice.monumentsnearby.data.Monument
 import com.fabrice.monumentsnearby.data.category
 import org.osmdroid.config.Configuration
@@ -285,11 +286,10 @@ private fun configureOsmdroid(context: Context) {
         load(context, context.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
         osmdroidBasePath = File(context.cacheDir, "osmdroid")
         osmdroidTileCache = File(osmdroidBasePath, "tiles")
-        // User-Agent requis par les serveurs de tuiles : identifiant unique + contact
-        val version = runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty()
-        userAgentValue = "MonumentsNearby/$version (Android; fh@fh-ec.fr)"
+        // User-Agent requis par les serveurs de tuiles : identifiant unique + URL
+        // du projet. Jamais d'adresse e-mail personnelle ici — elle est extraite
+        // de l'APK et envoyée en clair à chaque requête de tuile.
+        userAgentValue = Http.userAgent
         // Les tuiles expirées restent servies 30 jours : utile hors ligne
         expirationExtendedDuration = 30L * 24 * 60 * 60 * 1000
     }
