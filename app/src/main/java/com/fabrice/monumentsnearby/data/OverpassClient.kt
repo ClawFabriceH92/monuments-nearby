@@ -136,7 +136,7 @@ object OverpassClient {
                 wikipedia = wikipedia,
                 imageUrl = tags.optString("image").takeIf { it.isNotBlank() }
                     ?.replace("http://", "https://"),
-                wikidataId = tags.optString("wikidata").takeIf { it.isNotBlank() },
+                wikidataId = tags.optString("wikidata").takeIf { isValidWikidataId(it) },
                 wikipediaTitle = wikipedia?.substringAfter(':'),
                 openingHours = tags.optString("opening_hours").takeIf { it.isNotBlank() },
                 fee = tags.optString("charge").takeIf { it.isNotBlank() }
